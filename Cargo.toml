@@ -28,6 +28,7 @@ futures-util = "0.3"
 tokio-tungstenite = "0.23"
 directories = "5"
 rand = "0.8"
+sys-locale = "0.3"
 
 [profile.release]
 opt-level = "z"

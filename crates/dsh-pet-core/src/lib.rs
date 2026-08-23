@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod config;
+pub mod i18n;
 pub mod rpc;
 pub mod sse;
 pub mod state;
@@ -11,6 +12,7 @@ pub mod types;
 
 pub use assets::{Spout, SpritePack};
 pub use config::Config;
+pub use i18n::{current_lang, detect_lang, set_lang, t, tr, Lang};
 pub use rpc::RpcClient;
 pub use sse::SseConnector;
 pub use state::PetState;

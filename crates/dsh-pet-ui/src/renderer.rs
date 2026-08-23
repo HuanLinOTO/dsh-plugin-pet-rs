@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ab_glyph::{point, Font, FontArc, ScaleFont};
+use dsh_pet_core::i18n::t;
 use dsh_pet_core::{Mode, Snapshot, SpritePack};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
@@ -463,9 +464,9 @@ impl Renderer {
         let x = (self.pixmap.width() as f32 - w) / 2.0;
         self.draw_card_background(x, y, w, h, 1.0);
 
-        // 标题 "设置"
+        // 标题
         self.draw_text(
-            "设置",
+            t("settings.title"),
             x + 14.0 * scale,
             y + 10.0 * scale,
             16.0 * scale,
@@ -483,9 +484,9 @@ impl Renderer {
             20.0 * scale,
             1.0,
         );
-        // "声音提醒" 标签
+        // 声音提醒标签
         self.draw_text(
-            "声音提醒",
+            t("settings.sound"),
             x + 14.0 * scale,
             y + 48.0 * scale,
             13.0 * scale,
@@ -527,9 +528,9 @@ impl Renderer {
             );
         }
 
-        // "DSH 地址" 标签
+        // DSH 地址标签
         self.draw_text(
-            "DSH 地址",
+            t("settings.endpoint"),
             x + 14.0 * scale,
             y + 74.0 * scale,
             13.0 * scale,
@@ -582,7 +583,7 @@ impl Renderer {
 
         if is_empty && !self.endpoint_focused {
             self.draw_text(
-                "点击输入…",
+                t("settings.placeholder"),
                 text_x,
                 text_y,
                 text_size,

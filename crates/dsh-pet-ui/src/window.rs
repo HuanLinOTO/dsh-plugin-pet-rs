@@ -6,6 +6,7 @@
 // 但为保持与 main.rs 中 EventLoop::run 闭包形式的一致性，v1 仍用此 API。
 #![allow(deprecated)]
 
+use dsh_pet_core::i18n::t;
 use dsh_pet_core::Config;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event_loop::EventLoop;
@@ -16,7 +17,7 @@ use winit::window::{Window, WindowLevel};
 /// 泛型 `T` 为用户事件类型，由 app crate 定义。
 pub fn create_window<T>(el: &EventLoop<T>, config: &Config) -> anyhow::Result<Window> {
     let mut builder = Window::default_attributes()
-        .with_title("DSH 桌宠")
+        .with_title(t("app.title"))
         // Electron 原版窗口固定 280×340；pet_scale 只缩放鲸鱼舞台，不缩放窗口/气泡。
         .with_inner_size(LogicalSize::new(280u32, 340u32))
         .with_transparent(true)

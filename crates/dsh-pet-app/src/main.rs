@@ -46,6 +46,9 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 语言：环境变量 DSH_PET_LANG > 系统 locale > 中文
+    dsh_pet_core::i18n::set_lang(dsh_pet_core::i18n::detect_lang());
+
     // --shot 模式：渲染 5 状态截图后退出
     let args: Vec<String> = std::env::args().collect();
     if let Some(idx) = args.iter().position(|a| a == "--shot") {

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use crate::i18n::{t, tr};
 use crate::types::*;
 
 /// 完成待查看条目的保留时长（2 分钟）
@@ -83,7 +84,7 @@ impl PetState {
                 .as_ref()
                 .and_then(|p| p.values.as_ref())
                 .and_then(|v| v.title.clone())
-                .unwrap_or_else(|| "未命名会话".to_string());
+                .unwrap_or_else(|| t("session.unnamed").to_string());
             let todos = s.projections.and_then(|p| p.values).and_then(|v| v.todos);
             let was_running = self
                 .sessions
@@ -260,10 +261,12 @@ impl PetState {
             attention.push(AttentionItem {
                 kind: AttentionKind::Approval,
                 session_id: a.session_id.clone(),
-                text: format!(
-                    "「{}」请求使用 {}",
-                    self.session_title(&a.session_id),
-                    a.tool_name
+                text: tr(
+                    "bubble.attention.approval",
+                    &[
+                        ("session", &self.session_title(&a.session_id)),
+                        ("tool", &a.tool_name),
+                    ],
                 ),
             });
         }
@@ -271,7 +274,13 @@ impl PetState {
             attention.push(AttentionItem {
                 kind: AttentionKind::Question,
                 session_id: q.session_id.clone(),
-                text: format!("「{}」：{}", self.session_title(&q.session_id), q.text),
+                text: tr(
+                    "bubble.attention.question",
+                    &[
+                        ("session", &self.session_title(&q.session_id)),
+                        ("question", &q.text),
+                    ],
+                ),
             });
         }
 
@@ -287,20 +296,28 @@ impl PetState {
         let (mode, title, body) = if !self.connected {
             (
                 Mode::Offline,
-                "连不上 DSH 😢".to_string(),
-                self.last_error
-                    .clone()
-                    .map(|e| format!("GUI 无响应（{e}）"))
-                    .unwrap_or_else(|| "GUI 未启动，我会自动重试".to_string()),
+                t("bubble.offline.title").to_string(),
+                match &self.last_error {
+                    Some(e) => tr("bubble.offline.error", &[("error", e)]),
+                    None => t("bubble.offline.retry").to_string(),
+                },
             )
         } else if !attention.is_empty() {
             (
                 Mode::Attention,
-                format!("需要你确认 · {} 项", attention.len()),
+                tr(
+                    "bubble.attention.title",
+                    &[("count", &attention.len().to_string())],
+                ),
                 attention
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| format!("{}. {}", i + 1, a.text))
+                    .map(|(i, a)| {
+                        tr(
+                            "bubble.list.item",
+                            &[("n", &(i + 1).to_string()), ("text", &a.text)],
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
@@ -310,33 +327,52 @@ impl PetState {
                 .values()
                 .filter(|s| s.running)
                 .enumerate()
-                .map(|(i, s)| format!("{}. 「{}」", i + 1, s.title))
+                .map(|(i, s)| {
+                    tr(
+                        "bubble.session.item",
+                        &[("n", &(i + 1).to_string()), ("title", &s.title)],
+                    )
+                })
                 .collect();
             let mut body = lines.join("\n");
             if !done_list.is_empty() {
-                body.push_str(&format!("\n—\n另有 {} 个已完成待查看", done_list.len()));
+                body.push_str(&format!(
+                    "\n—\n{}",
+                    tr(
+                        "bubble.working.more_done",
+                        &[("count", &done_list.len().to_string())]
+                    )
+                ));
             }
             (
                 Mode::Working,
-                format!("正在干活…（{} 个会话）", running.len()),
+                tr(
+                    "bubble.working.title",
+                    &[("count", &running.len().to_string())],
+                ),
                 body,
             )
         } else if !done_list.is_empty() {
             (
                 Mode::Done,
-                "任务完成啦 🎉".to_string(),
+                t("bubble.done.title").to_string(),
                 done_list
                     .iter()
                     .enumerate()
-                    .map(|(i, d)| format!("{}. 「{}」", i + 1, d.title))
+                    .map(|(i, d)| {
+                        tr(
+                            "bubble.session.item",
+                            &[("n", &(i + 1).to_string()), ("title", &d.title)],
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
         } else {
             (
                 Mode::Idle,
-                "休息中 💤".to_string(),
-                "没有运行中的任务".to_string(),
+                t("bubble.idle.title").to_string(),
+                t("bubble.idle.body").to_string(),
             )
         };
 
@@ -367,6 +403,6 @@ impl PetState {
         self.sessions
             .get(id)
             .map(|s| s.title.clone())
-            .unwrap_or_else(|| "某会话".to_string())
+            .unwrap_or_else(|| t("session.placeholder").to_string())
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! 对应 main.js L314-374 的 trayIcon() + buildMenu()。
 
+use dsh_pet_core::i18n::{t, tr};
+use dsh_pet_core::Config;
 use std::sync::Mutex;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -53,25 +55,38 @@ pub fn create(sound_on: bool, bubble_visible: bool, scale: f32) -> Option<TrayUi
     let icon = load_tray_icon();
 
     let menu = Menu::new();
-    let open_gui = MenuItem::new("打开 DSH GUI", true, None);
+    let open_gui = MenuItem::new(t("tray.open_gui"), true, None);
     let toggle_bubble = MenuItem::new(
         if bubble_visible {
-            "隐藏气泡"
+            t("tray.hide_bubble")
         } else {
-            "显示气泡"
+            t("tray.show_bubble")
         },
         true,
         None,
     );
-    let sound = CheckMenuItem::new("状态提示音", true, sound_on, None);
-    let test_sound = MenuItem::new("测试提示音", true, None);
+    let sound = CheckMenuItem::new(t("tray.sound"), true, sound_on, None);
+    let test_sound = MenuItem::new(t("tray.test_sound"), true, None);
     let sep1 = PredefinedMenuItem::separator();
-    let scale_label = MenuItem::new(format!("鲸鱼大小 {}%", (scale * 100.0) as u32), false, None);
-    let scale_up = MenuItem::new("  放大", true, None);
-    let scale_down = MenuItem::new("  缩小", true, None);
-    let scale_reset = MenuItem::new("  重置（默认 67%）", true, None);
+    let size = (scale * 100.0) as u32;
+    let scale_label = MenuItem::new(
+        tr("tray.scale_label", &[("size", &size.to_string())]),
+        false,
+        None,
+    );
+    let scale_up = MenuItem::new(format!("  {}", t("tray.scale_up")), true, None);
+    let scale_down = MenuItem::new(format!("  {}", t("tray.scale_down")), true, None);
+    let default_pct = (Config::SCALE_DEFAULT * 100.0) as u32;
+    let scale_reset = MenuItem::new(
+        format!(
+            "  {}",
+            tr("tray.scale_reset", &[("percent", &default_pct.to_string())])
+        ),
+        true,
+        None,
+    );
     let sep2 = PredefinedMenuItem::separator();
-    let quit = MenuItem::new("退出桌宠", true, None);
+    let quit = MenuItem::new(t("tray.quit"), true, None);
 
     let _ = menu.append(&open_gui);
     let _ = menu.append(&toggle_bubble);
@@ -101,7 +116,7 @@ pub fn create(sound_on: bool, bubble_visible: bool, scale: f32) -> Option<TrayUi
     }
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("DSH 桌宠")
+        .with_tooltip(t("app.title"))
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()

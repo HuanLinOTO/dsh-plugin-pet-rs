@@ -22,6 +22,7 @@ futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 directories = { workspace = true }
 rand = { workspace = true }
+sys-locale = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

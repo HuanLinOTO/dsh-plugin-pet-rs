@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::t;
+
 /// 鲸鱼状态（优先级从高到低：starting > offline > attention > working > done > idle）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mode {
@@ -93,8 +95,8 @@ impl Snapshot {
         Self {
             mode: Mode::Starting,
             bubble: Bubble {
-                title: "启动中…".to_string(),
-                body: "正在连接 DSH".to_string(),
+                title: t("bubble.starting.title").to_string(),
+                body: t("bubble.starting.body").to_string(),
             },
             running: vec![],
             attention: vec![],
