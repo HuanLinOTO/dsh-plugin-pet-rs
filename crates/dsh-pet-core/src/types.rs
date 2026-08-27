@@ -147,10 +147,8 @@ pub enum StateEvent {
         ok: bool,
         error: Option<String>,
     },
-    /// /api/events.mux 推送帧
-    MuxFrame(serde_json::Value),
-    /// /api/events.host 推送帧
-    HostFrame(serde_json::Value),
+    /// /api/remote.mux 事件流 item 载荷（ready/emit/waterfall/cancel 帧）
+    RemoteEvent(serde_json::Value),
     /// 定时心跳（30s），用于过期 TTL 清理
     Tick,
 }

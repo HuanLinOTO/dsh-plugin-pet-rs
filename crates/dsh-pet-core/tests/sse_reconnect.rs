@@ -1,5 +1,5 @@
-//! 事件连接器（WebSocket）集成测试
-//! 用 tokio-tungstenite 起一个本地 WebSocket 服务端，模拟 DSH 事件端点
+//! 事件连接器（WebSocket /api/remote.mux）集成测试
+//! 用 tokio-tungstenite 起一个本地 WebSocket 服务端，模拟 DSH Gateway 事件端点
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,21 +11,42 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-/// 启动一个 WebSocket 测试服务端，发送指定帧后关闭（或保持连接）
+/// 启动一个 WebSocket 测试服务端：校验客户端 open 帧，发送指定 item 帧后关闭（或保持连接）
+///
+/// open 帧校验失败时不发送任何帧（依赖帧数的断言会失败并给出原因）。
 async fn start_ws_server(
-    frames: Vec<String>,
+    item_values: Vec<serde_json::Value>,
     close_after_send: bool,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (String, tokio::sync::oneshot::Receiver<Option<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("ws://{addr}");
+    let (open_tx, open_rx) = tokio::sync::oneshot::channel();
 
     let handle = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-        for frame in &frames {
-            ws.send(Message::Text(frame.clone())).await.unwrap();
+        // 校验客户端发来的打开帧：endpoint 必须是 $events
+        let open_ok = match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                frame["type"] == "open"
+                    && frame["endpoint"] == "$events"
+                    && frame["payload"]["args"] == serde_json::json!({})
+            }
+            _ => false,
+        };
+        let _ = open_tx.send(open_ok.then(|| "open".to_string()));
+        if !open_ok {
+            return;
+        }
+
+        for value in &item_values {
+            let frame = serde_json::json!({ "type": "item", "streamId": "st1", "value": value });
+            if ws.send(Message::Text(frame.to_string())).await.is_err() {
+                return;
+            }
         }
 
         if close_after_send {
@@ -35,48 +56,9 @@ async fn start_ws_server(
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
+    drop(handle);
 
-    (url, handle)
-}
-
-/// 启动一个持续运行的 WebSocket 服务端（预留，当前测试未使用）
-#[allow(dead_code)]
-async fn start_persistent_ws_server(
-    frames: Vec<String>,
-) -> (String, Arc<AtomicUsize>, CancellationToken) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let url = format!("ws://{addr}");
-    let count = Arc::new(AtomicUsize::new(0));
-    let cancel = CancellationToken::new();
-
-    let count_clone = count.clone();
-    let cancel_clone = cancel.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                accept_result = listener.accept() => {
-                    let (stream, _) = accept_result.unwrap();
-                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    let count_inner = count_clone.clone();
-                    let frames_inner = frames.clone();
-                    tokio::spawn(async move {
-                        for frame in &frames_inner {
-                            if ws.send(Message::Text(frame.clone())).await.is_err() {
-                                return;
-                            }
-                            count_inner.fetch_add(1, Ordering::SeqCst);
-                        }
-                        // 保持连接直到客户端断开
-                        while let Some(Ok(_)) = ws.next().await {}
-                    });
-                }
-                _ = cancel_clone.cancelled() => return,
-            }
-        }
-    });
-
-    (url, count, cancel)
+    (url, open_rx)
 }
 
 async fn run_connector_briefly(
@@ -85,7 +67,7 @@ async fn run_connector_briefly(
     cancel: CancellationToken,
     dwell: Duration,
 ) {
-    let connector = Arc::new(SseConnector::new(url, reqwest::Client::new()));
+    let connector = Arc::new(SseConnector::new(url, None));
     let cancel2 = cancel.clone();
     tokio::spawn(async move {
         connector.run(on_frame, None::<fn()>, cancel2).await;
@@ -97,9 +79,10 @@ async fn run_connector_briefly(
 
 #[tokio::test]
 async fn ws_normal_close_reconnects() {
-    // 服务端发送 1 帧后关闭 → 连接器应重连
-    let frame = r#"{"type":"server-request","rpcId":"r1","method":"session/queue","payload":{"type":"session/queue","items":[]}}"#;
-    let (url, _handle) = start_ws_server(vec![frame.to_string()], true).await;
+    // 服务端发送 1 帧（流保持）后断开 → 连接器应重连并至少收到 1 帧
+    let value =
+        serde_json::json!({ "type": "emit", "event": "api-session/activity", "args": ["s1", 1] });
+    let (url, open_rx) = start_ws_server(vec![value], true).await;
 
     let received = Arc::new(AtomicUsize::new(0));
     let r = received.clone();
@@ -115,15 +98,25 @@ async fn ws_normal_close_reconnects() {
     )
     .await;
 
+    // 服务端应确认连接器发送了合法的 $events 打开帧
+    let open = open_rx.await;
+    assert!(matches!(open, Ok(Some(_))), "服务端应收到合法 open 帧");
+
     // 应至少收到 1 帧（重连前的初始帧）
     assert!(received.load(Ordering::SeqCst) >= 1, "应收到至少 1 帧");
 }
 
 #[tokio::test]
-async fn ws_frame_payload_extracted() {
-    // 验证 payload 字段被正确提取
-    let frame = r#"{"type":"server-request","rpcId":"r1","method":"approval/requested","payload":{"type":"approval/requested","approvalId":"a1","sessionId":"s1","toolName":"bash","reason":"test"}}"#;
-    let (url, _handle) = start_ws_server(vec![frame.to_string()], true).await;
+async fn ws_item_value_extracted() {
+    // 验证 item 帧的 value 被正确提取并转发
+    let value = serde_json::json!({
+        "type": "waterfall",
+        "event": "approval/request",
+        "eventId": "e1",
+        "agentId": "s1",
+        "request": { "toolName": "bash", "reason": "test" },
+    });
+    let (url, _open_rx) = start_ws_server(vec![value], true).await;
 
     let received = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
     let r = received.clone();
@@ -139,16 +132,26 @@ async fn ws_frame_payload_extracted() {
     )
     .await;
 
-    let payload = received.lock().unwrap().clone().expect("应收到 payload");
-    assert_eq!(payload["type"], "approval/requested");
-    assert_eq!(payload["approvalId"], "a1");
-    assert_eq!(payload["toolName"], "bash");
+    let payload = received.lock().unwrap().clone().expect("应收到 item value");
+    assert_eq!(payload["type"], "waterfall");
+    assert_eq!(payload["event"], "approval/request");
+    assert_eq!(payload["request"]["toolName"], "bash");
 }
 
 #[tokio::test]
 async fn ws_malformed_json_skipped() {
     // 非 JSON 文本应被跳过，不崩溃
-    let (url, _handle) = start_ws_server(vec!["not json".to_string()], true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // 消费 open 帧
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        let _ = ws.send(Message::Text("not json".to_string())).await;
+        let _ = ws.send(Message::Close(None)).await;
+    });
 
     let received = Arc::new(AtomicUsize::new(0));
     let r = received.clone();
@@ -170,8 +173,8 @@ async fn ws_malformed_json_skipped() {
 #[tokio::test]
 async fn ws_cancel_exits_immediately() {
     // CancellationToken 取消 → 立即终止
-    let frame = r#"{"type":"server-request","rpcId":"r1","method":"session/queue","payload":{"type":"session/queue","items":[]}}"#;
-    let (url, _handle) = start_ws_server(vec![frame.to_string()], false).await;
+    let value = serde_json::json!({ "type": "emit", "event": "commands/change", "args": [] });
+    let (url, _open_rx) = start_ws_server(vec![value], false).await;
 
     let cancel = CancellationToken::new();
     let start = tokio::time::Instant::now();

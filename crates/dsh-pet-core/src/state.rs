@@ -20,6 +20,7 @@ pub struct PetState {
     pub pending_approvals: HashMap<String, Approval>,
     pub pending_questions: HashMap<String, Question>,
     pub done: HashMap<String, DoneEntry>,
+    /// 排队计数（v0.1.2-alpha.1 起 session/queue 事件不再转发，恒为 0；字段保留兼容 UI 快照）
     pub queued_count: usize,
     /// 上一帧的 mode，用于变化时打日志
     last_emitted_mode: Option<Mode>,
@@ -58,8 +59,7 @@ impl PetState {
                 ok,
                 error,
             } => self.apply_poll(sessions, ok, error),
-            StateEvent::MuxFrame(frame) => self.apply_mux_frame(frame),
-            StateEvent::HostFrame(frame) => self.apply_host_frame(frame),
+            StateEvent::RemoteEvent(frame) => self.apply_remote_event(frame),
             StateEvent::Tick => self.expire_ttl(),
         }
     }
@@ -117,116 +117,105 @@ impl PetState {
         self.done.retain(|_, d| now - d.at < DONE_WINDOW_MS);
     }
 
-    fn apply_mux_frame(&mut self, p: serde_json::Value) {
+    /// 消费一个 /api/remote.mux 事件流 item 载荷（ready/emit/waterfall/cancel）。
+    ///
+    /// 事件名对照（DSH v0.1.1-rc.1 → v0.1.2-alpha.1）：
+    /// - `host/session-status`（host WS 帧）→ emit `api-session/status`（args=[sessionId, running]）
+    /// - `approval/requested` / `approval/resolved`（mux WS 帧）→ waterfall `approval/request` + `cancel`
+    /// - `question/requested` / `question/resolved`（mux WS 帧）→ waterfall `user-questions/request` + `cancel`
+    /// - `session/queue`、`session/event`(turn/end) 无对应转发事件（排队计数恒 0；完成音改由运行翻转触发）
+    fn apply_remote_event(&mut self, p: serde_json::Value) {
         let frame_type = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
         match frame_type {
-            "approval/requested" => {
-                if let (Some(id), Some(sid), Some(tool)) = (
-                    p.get("approvalId").and_then(|v| v.as_str()),
-                    p.get("sessionId").and_then(|v| v.as_str()),
-                    p.get("toolName").and_then(|v| v.as_str()),
-                ) {
-                    self.pending_approvals.insert(
-                        id.to_string(),
-                        Approval {
-                            approval_id: id.to_string(),
-                            session_id: sid.to_string(),
-                            tool_name: tool.to_string(),
-                            reason: p
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            requested_at: now_ms(),
-                        },
-                    );
+            "emit" => {
+                let event = p.get("event").and_then(|e| e.as_str()).unwrap_or("");
+                if event == "api-session/status" {
+                    if let (Some(session_id), Some(running)) = (
+                        p.pointer("/args/0").and_then(|v| v.as_str()),
+                        p.pointer("/args/1").and_then(|v| v.as_bool()),
+                    ) {
+                        self.apply_session_status(session_id, running);
+                    }
                 }
             }
-            "approval/resolved" => {
-                if let Some(id) = p.get("approvalId").and_then(|v| v.as_str()) {
-                    self.pending_approvals.remove(id);
+            // waterfall（审批/提问）：state 只记录展示；回执 next 由网络任务负责
+            "waterfall" => {
+                let event = p.get("event").and_then(|e| e.as_str()).unwrap_or("");
+                let event_id = p.get("eventId").and_then(|v| v.as_str()).unwrap_or("");
+                let session_id = p.get("agentId").and_then(|v| v.as_str()).unwrap_or("");
+                if event_id.is_empty() {
+                    return;
+                }
+                match event {
+                    "approval/request" => {
+                        self.pending_approvals.insert(
+                            event_id.to_string(),
+                            Approval {
+                                approval_id: event_id.to_string(),
+                                session_id: session_id.to_string(),
+                                tool_name: p
+                                    .pointer("/request/toolName")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                reason: p
+                                    .pointer("/request/reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                requested_at: now_ms(),
+                            },
+                        );
+                    }
+                    "user-questions/request" => {
+                        self.pending_questions.insert(
+                            event_id.to_string(),
+                            Question {
+                                question_rpc_id: event_id.to_string(),
+                                session_id: session_id.to_string(),
+                                text: p
+                                    .pointer("/request/questions/0/question")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                requested_at: now_ms(),
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
-            "question/requested" => {
-                if let Some(id) = p.get("questionRpcId").and_then(|v| v.as_str()) {
-                    let text = p
-                        .get("questions")
-                        .and_then(|q| q.as_array())
-                        .and_then(|arr| arr.first())
-                        .and_then(|q| q.get("question"))
-                        .and_then(|q| q.as_str())
-                        .unwrap_or("");
-                    self.pending_questions.insert(
-                        id.to_string(),
-                        Question {
-                            question_rpc_id: id.to_string(),
-                            session_id: p
-                                .get("sessionId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            text: text.to_string(),
-                            requested_at: now_ms(),
-                        },
-                    );
+            // waterfall 取消（审批被别处决定 / 提问被关闭）→ 移除待决项
+            "cancel" => {
+                if let Some(event_id) = p.get("eventId").and_then(|v| v.as_str()) {
+                    self.pending_approvals.remove(event_id);
+                    self.pending_questions.remove(event_id);
                 }
             }
-            "question/resolved" => {
-                if let Some(id) = p.get("questionRpcId").and_then(|v| v.as_str()) {
-                    self.pending_questions.remove(id);
-                }
-            }
-            "session/queue" => {
-                self.queued_count = p
-                    .get("items")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-            }
-            "session/event"
-                // 一轮回答完成（turn/end completed）：触发完成音
-                // main.js L232-235
-                if p.get("event").and_then(|e| e.get("type")).and_then(|t| t.as_str())
-                    == Some("turn/end")
-                    && p
-                        .get("event")
-                        .and_then(|e| e.get("reason"))
-                        .and_then(|r| r.get("kind"))
-                        .and_then(|k| k.as_str())
-                        == Some("completed")
-                => {
-                    self.done_sound_pending = true;
-                }
             _ => {}
         }
     }
 
-    fn apply_host_frame(&mut self, p: serde_json::Value) {
-        let frame_type = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if frame_type != "host/session-status" {
-            return;
-        }
-        let session_id = match p.get("sessionId").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => return,
-        };
-        let running = p.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
-
-        if let Some(cur) = self.sessions.get_mut(&session_id) {
+    /// 会话运行状态翻转：标记完成待查看、触发完成音信号、清除该会话残留待决项。
+    fn apply_session_status(&mut self, session_id: &str, running: bool) {
+        if let Some(cur) = self.sessions.get_mut(session_id) {
             let was_running = cur.running;
             cur.running = running;
             if was_running && !running {
                 self.done.insert(
-                    session_id.clone(),
+                    session_id.to_string(),
                     DoneEntry {
-                        session_id: session_id.clone(),
+                        session_id: session_id.to_string(),
                         title: cur.title.clone(),
                         at: now_ms(),
                     },
                 );
+                // 完成音信号：旧版由 turn/end completed 会话事件触发，
+                // 该事件不再转发；以运行状态下降沿代替。
+                self.done_sound_pending = true;
             }
         }
-        // 会话结束：清除残留待决项（resolved 事件可能未送达，避免跨会话残留）
+        // 会话结束：清除残留待决项（cancel 事件可能未送达，避免跨会话残留）
         if !running {
             self.pending_approvals
                 .retain(|_, a| a.session_id != session_id);

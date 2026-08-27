@@ -13,14 +13,14 @@ DeepSeek Harness 桌面宠物鲸鱼，Rust 原生实现，三端支持（Windows
 ## 功能
 
 - 🐋 5 态鲸鱼：`offline > attention > working > done > idle`
-- ⚡ 双 SSE 实时推送（`events.mux` + `events.host`）+ 2s 轮询兜底
+- ⚡ WebSocket 实时事件流（`/api/remote.mux`）+ 2s 轮询兜底
 - 🎨 HD 像素画鲸鱼（80×58 网格）+ 喷水水滴动画 + zzz/spark 叠层
 - 💬 状态气泡（多会话聚合列表，可滚动，popIn 动画）
 - 🔔 状态提示音（attention / done，custom/ 可覆盖）
 - 🖼️ 透明置顶悬浮窗 + 系统托盘 + 拖拽 + 大小调节
 - ⚙️ 内嵌设置面板（双击鲸鱼打开）：声音开关、DSH 地址编辑、热切换
 - 📦 `custom/sprites.json` 素材包 + `custom/*.m4a|mp3` 自定义音效
-- 🔒 对 DSH 零侵入（纯只读 HTTP/SSE）
+- 🔒 对 DSH 零侵入（纯只读 HTTP/WebSocket；waterfall 事件一律回执 `next` 透传，不代答审批/提问）
 
 ## 操作指南
 
@@ -73,7 +73,7 @@ DeepSeek Harness 桌面宠物鲸鱼，Rust 原生实现，三端支持（Windows
 | `Ctrl+Z` | 撤销上次编辑 |
 
 > 地址必须以 `http://` 或 `https://` 开头，否则提交时恢复原值。
-> 提交有效地址后，RPC 轮询和双 SSE 连接会立即用新地址重建（热切换），无需重启。
+> 提交有效地址后，RPC 轮询和事件流连接会立即用新地址重建（热切换），无需重启。
 > 输入框支持中文输入法（IME），预编辑文本会带下划线显示。
 
 **关闭设置**：点击右上角 `×` 或按 `Esc`（输入框无焦点时）。
@@ -120,12 +120,27 @@ cargo run --release
 # 指定 DSH URL（优先于配置文件）
 DSH_PET_URL=http://localhost:3080 cargo run --release
 
+# 指定 DSH 一次性启动 token（优先于配置文件）
+# 取 dsh web 启动时打印的 URL 中 ?token= 的值
+DSH_PET_TOKEN=<token> cargo run --release
+
 # 截图自检（5 状态 × 3 时间点 → PNG）
 cargo run --release -- --shot .shots
 ```
 
 > DSH 地址优先级：环境变量 `DSH_PET_URL` > 配置文件 > 默认值 `http://127.0.0.1:3080`。
 > 运行时通过设置面板修改的地址会保存到配置文件，下次启动自动使用。
+> token 优先级：环境变量 `DSH_PET_TOKEN` > 配置文件 `token` 字段。
+
+## 鉴权（DSH v0.1.2-alpha.1 起必需）
+
+DSH v0.1.2-alpha.1 起 `/api` 全部要求浏览器会话鉴权（loopback 也不例外）。桌宠启动时用
+一次性启动 token 换取会话 cookie：把 `dsh web` 启动时打印的 URL 中 `?token=` 的值填入
+配置文件 `token` 字段（或 `DSH_PET_TOKEN` 环境变量）即可。
+
+- 未配置 token：所有请求 401，鲸鱼显示 offline 气泡并提示错误。
+- token 无效/过期：重启 `dsh web` 取新的启动 URL。
+- token 只在启动/热切换时交换一次；cookie 过期（默认 30 天）后重启桌宠即可。
 
 ## 配置文件
 
@@ -143,6 +158,7 @@ cargo run --release -- --shot .shots
   "bubble_visible": true,
   "sound_on": true,
   "endpoint": "http://127.0.0.1:3080",
+  "token": "dsh-web 启动 URL 中 ?token= 的值",
   "window_x": 2268,
   "window_y": 1084
 }
@@ -167,7 +183,7 @@ custom/
 
 ```
 crates/
-├── dsh-pet-core/   # 状态机、RPC、SSE、配置、素材包（纯逻辑，可独立测试）
+├── dsh-pet-core/   # 状态机、RPC、remote.mux 事件流、配置、素材包（纯逻辑，可独立测试）
 ├── dsh-pet-ui/     # 窗口、渲染器、输入、emoji 图集（winit + tiny-skia + softbuffer）
 └── dsh-pet-app/    # 主入口、异步任务、音频、托盘、平台适配
 ```
@@ -215,9 +231,22 @@ GNOME 默认无系统托盘，需安装 [AppIndicator and KStatusNotifierItem Su
 
 ## 测试
 
-- `dsh-pet-core` 单元测试：状态机 5 态转换、TTL 过期、SSE 帧解析
-- SSE 重连集成测试（wiremock）：覆盖正常关闭、部分帧、非 JSON、无空格 `data:`、HTTP 5xx、取消等 6 case
+- `dsh-pet-core` 单元测试：状态机 5 态转换、TTL 过期、remote.mux 逻辑流帧解析
+- WebSocket 重连集成测试（真实 WS 服务端）：覆盖正常关闭、item 载荷提取、非 JSON、取消、连接拒绝等 case
 - `--shot` 截图回归：5 状态 × 3 时间点 → PNG 像素 diff
+
+## 与 DSH v0.1.2-alpha.1 的协议对照
+
+| 旧（v0.1.1-rc.1） | 新（v0.1.2-alpha.1） |
+|---|---|
+| WS `/api/events.mux` + `/api/events.host` | 单一 WS `/api/remote.mux`，open `$events` 流 |
+| 帧 `{type:'server-request', method, payload}` | item 帧 `{type:'item', streamId, value}` |
+| `approval/requested` / `approval/resolved` | waterfall `approval/request`（eventId/agentId/request）+ `cancel` |
+| `question/requested` / `question/resolved` | waterfall `user-questions/request` + `cancel` |
+| `host/session-status` | emit `api-session/status`（args=[sessionId, running]） |
+| `session/queue`、`session/event`(turn/end) | 不再转发（排队计数恒 0；完成音由运行翻转触发） |
+| POST `/api/session.list`（payload `{}`） | POST `/api/session/list`（payload `{args:{request:{}}}`） |
+| 无鉴权 | 一次性 token → `dsh-auth-*` cookie，全部请求需携带 |
 
 ## License
 
