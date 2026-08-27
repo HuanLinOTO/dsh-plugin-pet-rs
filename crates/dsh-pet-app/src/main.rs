@@ -76,6 +76,12 @@ fn main() -> anyhow::Result<()> {
         .trim_end_matches('/')
         .to_string();
 
+    // DSH token：环境变量优先，其次配置文件（dsh web 启动 URL 中 ?token= 的值）
+    let dsh_token = std::env::var("DSH_PET_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or_else(|| config.token.clone());
+
     // 资源
     let custom_dir = platform::custom_dir();
     let sprites = Arc::new(dsh_pet_core::SpritePack::load(&custom_dir)?);
@@ -92,13 +98,14 @@ fn main() -> anyhow::Result<()> {
     let (event_tx, event_rx) = mpsc::channel::<StateEvent>(256);
     let (snapshot_tx, snapshot_rx) = watch::channel(Snapshot::starting());
 
-    // HTTP 客户端（RPC 用，SSE 走 WebSocket 不需要 HTTP 客户端）
+    // HTTP 客户端（RPC 用，事件流走 WebSocket 不需要 HTTP 客户端）
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    // 启动网络任务（RPC + 双 SSE）— endpoint 变更时可通过 spawn_network_tasks 重建
-    let mut net_cancel = spawn_network_tasks(&rt, &dsh_url, &http, event_tx.clone());
+    // 启动网络任务（RPC + 事件流）— endpoint/token 变更时可通过 spawn_network_tasks 重建
+    let mut net_cancel =
+        spawn_network_tasks(&rt, &dsh_url, dsh_token.clone(), &http, event_tx.clone());
 
     // 定时心跳（独立于网络任务，endpoint 变更不影响）
     rt.spawn(tick_task(event_tx.clone(), app_cancel.clone()));
@@ -246,6 +253,7 @@ fn main() -> anyhow::Result<()> {
                                 &mut renderer,
                                 &mut config,
                                 &mut dsh_url,
+                                dsh_token.clone(),
                                 &mut net_cancel,
                                 &rt,
                                 &http,
@@ -274,6 +282,7 @@ fn main() -> anyhow::Result<()> {
                                             &mut renderer,
                                             &mut config,
                                             &mut dsh_url,
+                                            dsh_token.clone(),
                                             &mut net_cancel,
                                             &rt,
                                             &http,
@@ -314,6 +323,7 @@ fn main() -> anyhow::Result<()> {
                                             &mut renderer,
                                             &mut config,
                                             &mut dsh_url,
+                                            dsh_token.clone(),
                                             &mut net_cancel,
                                             &rt,
                                             &http,
@@ -379,6 +389,7 @@ fn main() -> anyhow::Result<()> {
                                 &mut renderer,
                                 &mut config,
                                 &mut dsh_url,
+                                dsh_token.clone(),
                                 &mut net_cancel,
                                 &rt,
                                 &http,
@@ -640,6 +651,7 @@ fn commit_endpoint_if_focused(
     renderer: &mut Renderer,
     config: &mut Config,
     dsh_url: &mut String,
+    dsh_token: Option<String>,
     net_cancel: &mut CancellationToken,
     rt: &tokio::runtime::Runtime,
     http: &reqwest::Client,
@@ -655,7 +667,7 @@ fn commit_endpoint_if_focused(
         *dsh_url = trimmed;
         config.save();
         net_cancel.cancel();
-        *net_cancel = spawn_network_tasks(rt, dsh_url, http, event_tx.clone());
+        *net_cancel = spawn_network_tasks(rt, dsh_url, dsh_token, http, event_tx.clone());
     } else {
         renderer.set_endpoint_text(dsh_url.clone());
     }

@@ -85,12 +85,12 @@ fn attention_over_working() {
         ok: true,
         error: None,
     });
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "approval/requested",
-        "approvalId": "a1",
-        "sessionId": "s1",
-        "toolName": "bash",
-        "reason": "执行命令",
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "waterfall",
+        "event": "approval/request",
+        "eventId": "a1",
+        "agentId": "s1",
+        "request": { "toolName": "bash", "reason": "执行命令" },
     })));
     let snap = state.build_snapshot();
     assert_eq!(snap.mode, Mode::Attention); // attention 优先级 > working
@@ -99,91 +99,97 @@ fn attention_over_working() {
 }
 
 #[test]
-fn question_added_and_resolved() {
+fn question_added_and_cancelled() {
     let mut state = PetState::new();
     state.apply(StateEvent::Poll {
         sessions: vec![mock_session("s1", "任务A", true)],
         ok: true,
         error: None,
     });
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "question/requested",
-        "questionRpcId": "q1",
-        "sessionId": "s1",
-        "questions": [{ "question": "选哪个方案？" }],
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "waterfall",
+        "event": "user-questions/request",
+        "eventId": "q1",
+        "agentId": "s1",
+        "request": { "questions": [{ "question": "选哪个方案？" }] },
     })));
     let snap = state.build_snapshot();
     assert_eq!(snap.mode, Mode::Attention);
     assert_eq!(snap.attention.len(), 1);
     assert!(snap.bubble.body.contains("选哪个方案？"));
-    // 解决后回到 working
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "question/resolved",
-        "questionRpcId": "q1",
+    // 取消（cancel 帧）后回到 working
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "cancel",
+        "eventId": "q1",
     })));
     assert_eq!(state.build_snapshot().mode, Mode::Working);
 }
 
 #[test]
-fn approval_resolved_returns_to_working() {
+fn approval_cancelled_returns_to_working() {
     let mut state = PetState::new();
     state.apply(StateEvent::Poll {
         sessions: vec![mock_session("s1", "任务A", true)],
         ok: true,
         error: None,
     });
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "approval/requested",
-        "approvalId": "a1",
-        "sessionId": "s1",
-        "toolName": "bash",
-        "reason": "",
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "waterfall",
+        "event": "approval/request",
+        "eventId": "a1",
+        "agentId": "s1",
+        "request": { "toolName": "bash" },
     })));
     assert_eq!(state.build_snapshot().mode, Mode::Attention);
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "approval/resolved",
-        "approvalId": "a1",
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "cancel",
+        "eventId": "a1",
     })));
     assert_eq!(state.build_snapshot().mode, Mode::Working);
 }
 
 #[test]
-fn session_queue_updates_count() {
+fn ready_and_unknown_events_are_ignored() {
     let mut state = PetState::new();
     state.apply(StateEvent::Poll {
         sessions: vec![],
         ok: true,
         error: None,
     });
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "session/queue",
-        "items": [{}, {}, {}],
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "ready",
+        "clientId": "c1",
+        "host": { "home": "/home/u" },
     })));
-    let snap = state.build_snapshot();
-    assert_eq!(snap.queued, 3);
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "emit",
+        "event": "commands/change",
+        "args": [],
+    })));
+    assert_eq!(state.build_snapshot().mode, Mode::Idle);
 }
 
 #[test]
-fn host_frame_flips_running_and_clears_pending() {
+fn session_status_flip_marks_done_and_clears_pending() {
     let mut state = PetState::new();
     state.apply(StateEvent::Poll {
         sessions: vec![mock_session("s1", "任务A", true)],
         ok: true,
         error: None,
     });
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "approval/requested",
-        "approvalId": "a1",
-        "sessionId": "s1",
-        "toolName": "bash",
-        "reason": "",
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "waterfall",
+        "event": "approval/request",
+        "eventId": "a1",
+        "agentId": "s1",
+        "request": { "toolName": "bash" },
     })));
     assert_eq!(state.build_snapshot().mode, Mode::Attention);
-    // host 推送：会话结束 → 清残留审批 + 标记 done
-    state.apply(StateEvent::HostFrame(json!({
-        "type": "host/session-status",
-        "sessionId": "s1",
-        "running": false,
+    // 实时推送：会话结束 → 清残留审批 + 标记 done
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "emit",
+        "event": "api-session/status",
+        "args": ["s1", false],
     })));
     let snap = state.build_snapshot();
     assert_eq!(snap.mode, Mode::Done);
@@ -192,7 +198,7 @@ fn host_frame_flips_running_and_clears_pending() {
 }
 
 #[test]
-fn turn_end_completed_sets_done_sound_pending() {
+fn session_status_flip_sets_done_sound_pending() {
     let mut state = PetState::new();
     state.apply(StateEvent::Poll {
         sessions: vec![mock_session("s1", "任务A", true)],
@@ -200,9 +206,10 @@ fn turn_end_completed_sets_done_sound_pending() {
         error: None,
     });
     assert!(!state.done_sound_pending);
-    state.apply(StateEvent::MuxFrame(json!({
-        "type": "session/event",
-        "event": { "type": "turn/end", "reason": { "kind": "completed" } }
+    state.apply(StateEvent::RemoteEvent(json!({
+        "type": "emit",
+        "event": "api-session/status",
+        "args": ["s1", false],
     })));
     assert!(state.done_sound_pending);
 }
@@ -262,24 +269,4 @@ fn disappeared_session_is_removed() {
     });
     assert_eq!(state.sessions.len(), 1);
     assert!(state.sessions.contains_key("s2"));
-}
-
-#[test]
-fn sse_no_space_data_prefix_is_parsed() {
-    // 验证 SseConnector 兼容 "data:{}" 无空格写法
-    // 通过单元测试覆盖 parse_block 逻辑
-    use dsh_pet_core::SseConnector;
-    use std::sync::{Arc, Mutex};
-
-    let sse = SseConnector::new("http://example".into(), reqwest::Client::new());
-    let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(vec![]));
-    let r = received.clone();
-    let on_frame = move |v: serde_json::Value| r.lock().unwrap().push(v);
-
-    // 模拟一个完整 SSE 块（含 data: 无空格写法）
-    let block = "data:{\"type\":\"session/queue\",\"items\":[]}";
-    // parse_block 是私有方法，这里通过行为验证：直接调用 run 不现实，改为验证
-    // SseConnector 的存在 + 构造即可。此测试主要保证类型可构造。
-    let _ = (sse, on_frame, block);
-    // 注：parse_block 的真正覆盖在 tests/sse_reconnect.rs 集成测试中
 }

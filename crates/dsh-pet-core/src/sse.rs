@@ -1,33 +1,54 @@
-//! 事件连接器：通过 WebSocket 连接 DSH 的 /api/events.* 端点。
+//! 事件连接器：通过 WebSocket 连接 DSH 的 /api/remote.mux 端点（Gateway Remote 流多路复用）。
 //!
-//! DSH 服务器的事件端点要求 WebSocket 升级（HTTP GET 会返回 426 Upgrade Required）。
-//! 每个 WebSocket 文本消息是一个 JSON 信封 `{type:'server-request', rpcId, method, payload}`，
-//! 其中 `payload` 是实际的 MuxFrame / HostFrame。
+//! DSH v0.1.2-alpha.1 起旧的 /api/events.mux、/api/events.host 双 WebSocket 下线，
+//! 事件统一走 Gateway 单一 `/api/remote.mux`：
+//! 客户端连接后发送一条打开帧 `{type:'open', streamId, endpoint:'$events', payload:{args:{}}}`，
+//! 之后每条服务端文本消息是一个逻辑流帧：
+//! `{type:'item', streamId, value}`（value 为 ready/emit/waterfall/cancel 事件帧）、
+//! `{type:'end', streamId}` 或 `{type:'error', streamId, error}`。
 //!
-//! 连接器是单向的（server → client only）；客户端发送任何消息都会被服务端关闭。
+//! 连接器是单向消费端（server → client only）；`end`/`error` 视为流终止并断开重连。
 //! 断线自动重连（3s 退避），支持 CancellationToken 取消。
 //!
-//! 注：类型名保留 `SseConnector` 是历史原因（spec 原假设为 SSE，实际 DSH 用 WebSocket）。
+//! 注：类型名保留 `SseConnector` 是历史原因（spec 原假设为 SSE，实际一直是 WebSocket）。
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::http::{header::COOKIE, HeaderValue};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tokio_util::sync::CancellationToken;
+
+/// Gateway 内部事件流端点（转发宿主 Cordis 事件）
+pub const REMOTE_EVENT_STREAM_ENDPOINT: &str = "$events";
+
+static STREAM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 逻辑流帧分类结果
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamFrame {
+    /// 事件载荷（item 帧的 value：ready/emit/waterfall/cancel）
+    Item(serde_json::Value),
+    /// 逻辑流终止（end / error 帧）→ 断开重连
+    Terminal,
+}
 
 pub struct SseConnector {
     url: String,
+    cookie: Option<String>,
 }
 
 impl SseConnector {
-    pub fn new(url: String, _http: reqwest::Client) -> Self {
-        Self { url }
+    pub fn new(url: String, cookie: Option<String>) -> Self {
+        Self { url, cookie }
     }
 
     /// 主循环：连接 → 读帧 → 断开后退避 3s 重连，直到 cancel。
     ///
-    /// - `on_frame`：每收到一个 WebSocket 文本消息的 payload 调用
+    /// - `on_frame`：每收到一个 item 帧的事件载荷调用
     /// - `on_reconnect`：每次断开重连前调用（用于清空 pending 状态等）
     pub async fn run<F, G>(&self, on_frame: F, on_reconnect: Option<G>, cancel: CancellationToken)
     where
@@ -57,7 +78,7 @@ impl SseConnector {
         }
     }
 
-    /// 单次连接：WebSocket 握手 → 读文本帧 → 解析 JSON → 提取 payload
+    /// 单次连接：WebSocket 握手 → 发送 $events 打开帧 → 读逻辑流帧
     async fn connect_and_read<F: Fn(serde_json::Value)>(&self, on_frame: &F) -> Result<()> {
         // http:// → ws://, https:// → wss://
         let ws_url = self
@@ -66,19 +87,43 @@ impl SseConnector {
             .replace("http://", "ws://");
 
         tracing::debug!("WebSocket 连接 {ws_url}");
-        let (ws_stream, response) = tokio_tungstenite::connect_async(&ws_url).await?;
+        let mut request = ws_url.into_client_request()?;
+        if let Some(cookie) = &self.cookie {
+            request
+                .headers_mut()
+                .insert(COOKIE, HeaderValue::from_str(cookie)?);
+        }
+
+        let (ws_stream, response) = tokio_tungstenite::connect_async(request).await?;
         tracing::info!("WebSocket {} 已连接 (HTTP {})", self.url, response.status());
 
         let mut stream = ws_stream;
 
+        // 打开 $events 转发事件流
+        let stream_id = format!(
+            "pet-{}-{:x}",
+            crate::types::now_ms(),
+            STREAM_SEQ.fetch_add(1, Ordering::Relaxed),
+        );
+        let open = serde_json::json!({
+            "type": "open",
+            "streamId": stream_id,
+            "endpoint": REMOTE_EVENT_STREAM_ENDPOINT,
+            "payload": { "args": {} },
+        });
+        stream.send(Message::Text(open.to_string())).await?;
+
         while let Some(msg_result) = stream.next().await {
             let msg = msg_result?;
             match msg {
-                tokio_tungstenite::tungstenite::Message::Text(text) => {
-                    if let Some(payload) = parse_frame(&text) {
-                        on_frame(payload);
+                tokio_tungstenite::tungstenite::Message::Text(text) => match parse_frame(&text) {
+                    Some(StreamFrame::Item(value)) => on_frame(value),
+                    Some(StreamFrame::Terminal) => {
+                        tracing::info!("WebSocket {} 事件流终止，准备重连", self.url);
+                        break;
                     }
-                }
+                    None => {}
+                },
                 tokio_tungstenite::tungstenite::Message::Close(_) => {
                     tracing::info!("WebSocket {} 收到关闭帧", self.url);
                     break;
@@ -98,20 +143,17 @@ impl SseConnector {
     }
 }
 
-/// 解析 WebSocket 文本帧：JSON 信封 → 提取 payload
+/// 解析 WebSocket 文本帧：逻辑流帧 → 分类
 ///
-/// 信封格式：`{type:'server-request', rpcId, method, payload}`
-/// 返回 `payload` 字段（即 MuxFrame / HostFrame），无 payload 则返回整个 JSON。
-pub fn parse_frame(text: &str) -> Option<serde_json::Value> {
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(envelope) => {
-            let payload = envelope.get("payload").unwrap_or(&envelope).clone();
-            Some(payload)
-        }
-        Err(e) => {
-            tracing::warn!("WebSocket 帧解析失败: {e}");
-            None
-        }
+/// - `{type:'item', streamId, value}` → `StreamFrame::Item(value)`
+/// - `{type:'end'}` / `{type:'error', streamId, error}` → `StreamFrame::Terminal`
+/// - 非 JSON 或无关帧 → None
+pub fn parse_frame(text: &str) -> Option<StreamFrame> {
+    let frame: serde_json::Value = serde_json::from_str(text).ok()?;
+    match frame.get("type").and_then(|t| t.as_str())? {
+        "item" => Some(StreamFrame::Item(frame.get("value")?.clone())),
+        "end" | "error" => Some(StreamFrame::Terminal),
+        _ => None,
     }
 }
 
@@ -135,32 +177,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_frame_extracts_payload() {
-        let text = r#"{"type":"server-request","rpcId":"r1","method":"session/queue","payload":{"type":"session/queue","items":[]}}"#;
-        let payload = parse_frame(text).unwrap();
-        assert_eq!(payload["type"], "session/queue");
-        assert_eq!(payload["items"].as_array().unwrap().len(), 0);
+    fn parse_frame_extracts_item_value() {
+        let text = r#"{"type":"item","streamId":"s1","value":{"type":"emit","event":"api-session/status","args":["s1",true]}}"#;
+        match parse_frame(text) {
+            Some(StreamFrame::Item(value)) => {
+                assert_eq!(value["type"], "emit");
+                assert_eq!(value["event"], "api-session/status");
+                assert_eq!(value["args"][0], "s1");
+                assert_eq!(value["args"][1], true);
+            }
+            other => panic!("应为 item 帧，实际 {other:?}"),
+        }
     }
 
     #[test]
-    fn parse_frame_no_payload_returns_whole() {
-        let text = r#"{"type":"session/queue","items":[]}"#;
-        let payload = parse_frame(text).unwrap();
-        assert_eq!(payload["type"], "session/queue");
+    fn parse_frame_ready_item() {
+        let text = r#"{"type":"item","streamId":"s1","value":{"type":"ready","clientId":"c1","host":{"home":"/home/u"}}}"#;
+        match parse_frame(text) {
+            Some(StreamFrame::Item(value)) => {
+                assert_eq!(value["type"], "ready");
+                assert_eq!(value["clientId"], "c1");
+            }
+            other => panic!("应为 item 帧，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_frame_end_and_error_are_terminal() {
+        assert_eq!(
+            parse_frame(r#"{"type":"end","streamId":"s1"}"#),
+            Some(StreamFrame::Terminal)
+        );
+        assert_eq!(
+            parse_frame(
+                r#"{"type":"error","streamId":"s1","error":{"code":"internal","message":"boom","details":{}}}"#
+            ),
+            Some(StreamFrame::Terminal)
+        );
+    }
+
+    #[test]
+    fn parse_frame_unknown_type_ignored() {
+        assert!(parse_frame(r#"{"type":"ping"}"#).is_none());
+        assert!(parse_frame(r#"{"type":"open","streamId":"s1"}"#).is_none());
+    }
+
+    #[test]
+    fn parse_frame_item_without_value_is_none() {
+        assert!(parse_frame(r#"{"type":"item","streamId":"s1"}"#).is_none());
     }
 
     #[test]
     fn parse_frame_malformed_returns_none() {
         assert!(parse_frame("not json").is_none());
         assert!(parse_frame("").is_none());
-    }
-
-    #[test]
-    fn parse_frame_approval_requested() {
-        let text = r#"{"type":"server-request","rpcId":"r1","method":"approval/requested","payload":{"type":"approval/requested","approvalId":"a1","sessionId":"s1","toolName":"bash","reason":"test"}}"#;
-        let payload = parse_frame(text).unwrap();
-        assert_eq!(payload["type"], "approval/requested");
-        assert_eq!(payload["approvalId"], "a1");
-        assert_eq!(payload["toolName"], "bash");
     }
 }

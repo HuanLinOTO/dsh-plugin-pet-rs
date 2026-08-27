@@ -1,6 +1,6 @@
-//! 异步任务：轮询 session.list + 双 SSE + 定时心跳。
+//! 异步任务：轮询 session/list + /api/remote.mux 事件流 + 定时心跳。
 //!
-//! 对应 main.js L77-177 的 pollSessions / connectMux / connectHost。
+//! 对应 main.js 的 pollSessions / connectMux / connectHost（v0.1.2-alpha.1 起双 WS 收敛为单事件流）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 /// 轮询间隔
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// 轮询 session.list（2s 间隔）
+/// 轮询 session/list（2s 间隔）
 pub async fn poll_task(
     client: Arc<RpcClient>,
     tx: mpsc::Sender<StateEvent>,
@@ -46,38 +46,57 @@ pub async fn poll_task(
     }
 }
 
-/// SSE /api/events.mux（审批/提问/队列推送）
-pub async fn sse_mux_task(
-    sse: Arc<SseConnector>,
-    tx: mpsc::Sender<StateEvent>,
-    cancel: CancellationToken,
-) {
-    let tx_clone = tx.clone();
-    sse.run(
-        move |frame| {
-            let _ = tx_clone.try_send(StateEvent::MuxFrame(frame));
-        },
-        None::<fn()>,
-        cancel,
-    )
-    .await;
-}
-
-/// SSE /api/events.host（running 翻转即时推送；重连后补一次轮询）
-pub async fn sse_host_task(
+/// WebSocket /api/remote.mux（审批/提问/运行状态实时推送）
+///
+/// waterfall 事件（approval/request、user-questions/request）需要回执
+/// `{kind:'next'}` 透传，否则宿主 waterfall 链会一直等待本客户端，
+/// 冻结真实 GUI 的审批/提问弹窗。
+pub async fn remote_events_task(
     sse: Arc<SseConnector>,
     client: Arc<RpcClient>,
     tx: mpsc::Sender<StateEvent>,
     cancel: CancellationToken,
 ) {
+    // ready 帧携带的 clientId，waterfall 回执时使用
+    let event_client_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
     let tx_for_frame = tx.clone();
-    let tx_for_reconnect = tx.clone();
+    let client_for_frame = client.clone();
+    let client_id_for_frame = event_client_id.clone();
     let client_for_reconnect = client.clone();
+    let tx_for_reconnect = tx.clone();
+    let client_id_for_reconnect = event_client_id.clone();
+
     sse.run(
-        move |frame| {
-            let _ = tx_for_frame.try_send(StateEvent::HostFrame(frame));
+        move |value| {
+            let frame_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if frame_type == "ready" {
+                if let Some(id) = value.get("clientId").and_then(|v| v.as_str()) {
+                    *client_id_for_frame.lock().unwrap() = Some(id.to_string());
+                }
+            }
+            if frame_type == "waterfall" {
+                let client_id_snapshot = client_id_for_frame.lock().unwrap().clone();
+                if let (Some(event_id), Some(client_id)) = (
+                    value.get("eventId").and_then(|v| v.as_str()),
+                    client_id_snapshot.as_deref(),
+                ) {
+                    let client = client_for_frame.clone();
+                    let event_id = event_id.to_string();
+                    let client_id = client_id.to_string();
+                    tokio::spawn(async move {
+                        if let Err(e) = client.event_next(&client_id, &event_id).await {
+                            tracing::warn!("waterfall 回执失败 (eventId={event_id}): {e}");
+                        }
+                    });
+                }
+            }
+            let _ = tx_for_frame.try_send(StateEvent::RemoteEvent(value));
         },
         Some(move || {
+            // 重连后 clientId 失效，清空等待新 ready 帧
+            *client_id_for_reconnect.lock().unwrap() = None;
             // 重连后立即轮询补基线（防止漏掉连接期间的翻转）
             let client = client_for_reconnect.clone();
             let tx = tx_for_reconnect.clone();
@@ -110,38 +129,65 @@ pub async fn tick_task(tx: mpsc::Sender<StateEvent>, cancel: CancellationToken) 
     }
 }
 
-/// 创建 RPC + 双 SSE 客户端并 spawn 三个网络任务，返回用于取消的 CancellationToken。
+/// 创建 RPC + 事件流客户端并 spawn 网络任务，返回用于取消的 CancellationToken。
 ///
-/// endpoint 变更时调用此函数重建网络任务（热切换）。
+/// endpoint（或 token）变更时调用此函数重建网络任务（热切换）。
 pub fn spawn_network_tasks(
     rt: &tokio::runtime::Runtime,
     endpoint: &str,
+    token: Option<String>,
     http: &reqwest::Client,
     event_tx: mpsc::Sender<StateEvent>,
 ) -> CancellationToken {
     let cancel = CancellationToken::new();
-    let rpc_client = Arc::new(RpcClient::new(endpoint.to_string(), http.clone()));
-    let sse_mux = Arc::new(SseConnector::new(
-        format!("{endpoint}/api/events.mux"),
+    rt.spawn(network_bootstrap(
+        endpoint.to_string(),
+        token,
         http.clone(),
-    ));
-    let sse_host = Arc::new(SseConnector::new(
-        format!("{endpoint}/api/events.host"),
-        http.clone(),
-    ));
-    rt.spawn(poll_task(
-        rpc_client.clone(),
-        event_tx.clone(),
-        cancel.clone(),
-    ));
-    rt.spawn(sse_mux_task(sse_mux, event_tx.clone(), cancel.clone()));
-    rt.spawn(sse_host_task(
-        sse_host,
-        rpc_client,
         event_tx,
         cancel.clone(),
     ));
     cancel
+}
+
+/// 网络任务引导：换取会话 cookie（可选）→ 启动轮询 + 事件流任务。
+///
+/// DSH v0.1.2-alpha.1 起 /api 全部需要鉴权：无 token 时所有请求 401（Offline 气泡展示错误）。
+async fn network_bootstrap(
+    endpoint: String,
+    token: Option<String>,
+    http: reqwest::Client,
+    event_tx: mpsc::Sender<StateEvent>,
+    cancel: CancellationToken,
+) {
+    let base = RpcClient::new(endpoint.clone(), http);
+    let cookie = match token.as_deref() {
+        Some(token) if !token.is_empty() => match base.exchange_token(token).await {
+            Ok(cookie) => Some(cookie),
+            Err(e) => {
+                tracing::error!(
+                    "DSH token 交换失败（请核对 dsh web 启动 URL 中 ?token= 的值）: {e}"
+                );
+                None
+            }
+        },
+        _ => {
+            tracing::warn!(
+                "未配置 DSH token：v0.1.2-alpha.1 起 /api 需要鉴权，请求将 401。\
+                 请在配置文件 token 字段或 DSH_PET_TOKEN 环境变量填入 dsh web 启动 URL 中的 token"
+            );
+            None
+        }
+    };
+    tracing::info!("网络任务启动: {endpoint}（鉴权: {}）", cookie.is_some());
+
+    let client = Arc::new(base.with_cookie(cookie.clone()));
+    let sse = Arc::new(SseConnector::new(
+        format!("{endpoint}/api/remote.mux"),
+        cookie,
+    ));
+    tokio::spawn(poll_task(client.clone(), event_tx.clone(), cancel.clone()));
+    tokio::spawn(remote_events_task(sse, client, event_tx, cancel.clone()));
 }
 
 /// 校验 endpoint 字符串是否为合法的 http/https URL。

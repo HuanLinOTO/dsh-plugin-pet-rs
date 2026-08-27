@@ -20,6 +20,10 @@ pub struct Config {
     /// DSH 服务端地址（如 http://127.0.0.1:3080）
     #[serde(default = "Config::default_endpoint")]
     pub endpoint: String,
+    /// DSH 一次性启动 token（`dsh web` 启动 URL 中 `?token=` 的值），
+    /// 用于换取浏览器会话 cookie；DSH v0.1.2-alpha.1 起 /api 全部需要鉴权
+    #[serde(default)]
+    pub token: Option<String>,
     /// 窗口位置（保存上次位置，None 时定位到右下角）
     #[serde(default)]
     pub window_x: Option<i32>,
@@ -96,6 +100,7 @@ impl Default for Config {
             bubble_visible: true,
             sound_on: true,
             endpoint: Self::ENDPOINT_DEFAULT.to_string(),
+            token: None,
             window_x: None,
             window_y: None,
         }
@@ -116,6 +121,18 @@ mod tests {
         let json = r#"{"scale":0.67,"bubble_visible":true,"sound_on":true}"#;
         let config: Config = serde_json::from_str(json).unwrap();
         assert_eq!(config.endpoint, Config::ENDPOINT_DEFAULT);
+        assert_eq!(config.token, None);
+    }
+
+    #[test]
+    fn round_trip_token() {
+        let config = Config {
+            token: Some("abc-123_DEF".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.token.as_deref(), Some("abc-123_DEF"));
     }
 
     #[test]
